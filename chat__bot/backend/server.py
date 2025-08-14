@@ -9,6 +9,7 @@ import matplotlib.pyplot as plt
 from io import BytesIO
 from flask_cors import CORS
 import re
+import textwrap
 from collections import defaultdict
 # Importation des modules MongoDB
 from pymongo import MongoClient
@@ -247,30 +248,45 @@ def analyze_iso_response(norme, question, reponse, description):
     return evaluation, score, recommendation
 
 def generate_radar_chart(values, categories, title="Compliance Evaluation"):
-    """Generate radar chart visualization"""
+    """Generate radar chart visualization with wrapped labels and stable value handling"""
     try:
+        if not values or not categories:
+            return None
+        if len(values) != len(categories):
+            # Align lengths conservatively
+            min_len = min(len(values), len(categories))
+            values = values[:min_len]
+            categories = categories[:min_len]
+
+        # Do not mutate the caller's list
+        plot_values = list(values)
+        plot_values += plot_values[:1]
+
         num_vars = len(categories)
-        values += values[:1]
         angles = [n / float(num_vars) * 2 * 3.1416 for n in range(num_vars)]
         angles += angles[:1]
+
+        # Wrap long labels onto multiple lines for readability
+        wrapped_categories = [textwrap.fill(str(cat), width=24, break_long_words=False, break_on_hyphens=True) for cat in categories]
 
         fig, ax = plt.subplots(figsize=(8, 8), subplot_kw=dict(polar=True))
         ax.set_theta_offset(3.1416 / 2)
         ax.set_theta_direction(-1)
         ax.set_rlabel_position(0)
         ax.set_ylim(0, 100)
-        # Set x-tick (category) labels: black, larger, bold
+
+        # Axis labels
         ax.set_xticks(angles[:-1])
-        ax.set_xticklabels(categories, color='black', fontsize=13, fontweight='bold', wrap=True)
-        # Set y-tick (radial) labels: black, larger, bold
+        ax.set_xticklabels(wrapped_categories, color='black', fontsize=12, fontweight='bold')
         ax.set_yticks([20, 40, 60, 80, 100])
-        ax.set_yticklabels(['20', '40', '60', '80', '100'], color='black', fontsize=12, fontweight='bold')
-        # Set title: black, larger, bold
+        ax.set_yticklabels(['20', '40', '60', '80', '100'], color='black', fontsize=11, fontweight='bold')
         plt.title(title, color='black', fontsize=16, fontweight='bold', y=1.1)
 
-        ax.plot(angles, values, linewidth=2, linestyle='solid')
-        ax.fill(angles, values, 'b', alpha=0.1)
+        # Plot and fill
+        ax.plot(angles, plot_values, color='#1E88E5', linewidth=2)
+        ax.fill(angles, plot_values, color='#1E88E5', alpha=0.25)
 
+        plt.tight_layout()
         buf = BytesIO()
         plt.savefig(buf, format='png', bbox_inches='tight', dpi=120)
         plt.close(fig)
@@ -612,32 +628,31 @@ def get_responses(norme):
 # Nouvelle route pour récupérer l'historique des conversations
 @app.route("/api/conversations/history", methods=["GET"])
 def get_conversation_history():
-    """Get conversation history from MongoDB"""
+    """Get conversation history from MongoDB with robust serialization"""
     try:
         conversations = list(conversations_collection.find().sort("last_updated", -1))
-        
-        # Convert MongoDB objects to JSON-serializable format
         serialized_conversations = []
         for conv in conversations:
             serialized = {
-                "_id": str(conv["_id"]),  # Convert ObjectId to string
-                "norme": conv["norme"],
-                "description": conv["description"],
-                "created_at": conv["created_at"].isoformat(),  # Convert datetime to string
-                "last_updated": conv["last_updated"].isoformat(),
-                "status": conv["status"],
+                "_id": str(conv.get("_id")),
+                "norme": conv.get("norme", ""),
+                "description": conv.get("description", ""),
+                "created_at": safe_isoformat(conv.get("created_at")),
+                "last_updated": safe_isoformat(conv.get("last_updated")),
+                "status": conv.get("status", "in_progress"),
             }
-            if "final_score" in conv:
-                serialized["final_score"] = conv["final_score"]
+            if conv.get("final_score") is not None:
+                serialized["final_score"] = conv.get("final_score")
             serialized_conversations.append(serialized)
-        
+
         return jsonify({
             "success": True,
             "conversations": serialized_conversations
         })
     except Exception as e:
+        app.logger.error(f"Could not retrieve conversation history: {str(e)}", exc_info=True)
         return jsonify({
-            "error": f"Could not retrieve conversation history: {str(e)}"
+            "error": "Could not retrieve conversation history"
         }), 500
 
 def serialize_doc(doc):
@@ -662,6 +677,16 @@ def serialize_doc(doc):
 
     else:
         return doc  
+
+def safe_isoformat(value):
+    """Return an ISO 8601 string for datetimes; pass through strings; str() otherwise."""
+    if value is None:
+        return None
+    try:
+        return value.isoformat()
+    except AttributeError:
+        return str(value)
+
 @app.route("/api/conversations/<conversation_id>", methods=["GET"])
 def load_conversation(conversation_id):
     """Load a specific conversation by ID"""
@@ -855,10 +880,20 @@ def chapter_summary():
             f"Compliance for {chapter}"
         )
 
+        # Structured chart payload
+        chart_payload = {
+            "type": "radar",
+            "title": f"Compliance for {chapter}",
+            "labels": list(subchapter_scores.keys()),
+            "values": list(subchapter_scores.values()),
+            "image_base64": graphique if graphique else None
+        }
+
         return jsonify({
             "score_chapitre": chapter_score,
             "scores_sous_chapitres": subchapter_scores,
-            "graphique": graphique if graphique else None,
+            "graphique": graphique if graphique else None,  # legacy
+            "chart": chart_payload,
             "chapter": chapter
         })
 
@@ -956,21 +991,33 @@ def generate_summary():
                     }
 
             if grouped_data[chapter]:
-                chart = generate_radar_chart(
-                    [data["score"] for data in grouped_data[chapter].values()],
-                    list(grouped_data[chapter].keys()),
-                    f"Compliance for {chapter}"
-                )
+                values_sc = [data["score"] for data in grouped_data[chapter].values()]
+                labels_sc = list(grouped_data[chapter].keys())
+                chart = generate_radar_chart(values_sc, labels_sc, f"Compliance for {chapter}")
                 if chart:
                     graphiques_sous_chapitres[chapter] = chart
+                    # Also provide structured payload
+                    grouped_data[chapter]["_chart"] = {
+                        "type": "radar",
+                        "title": f"Compliance for {chapter}",
+                        "labels": labels_sc,
+                        "values": values_sc,
+                        "image_base64": chart
+                    }
 
         graphique_principal = None
+        main_chart = None
         if chapter_scores:
-            graphique_principal = generate_radar_chart(
-                list(chapter_scores.values()),
-                list(chapter_scores.keys()),
-                "Overall Compliance by Chapter"
-            )
+            labels_main = list(chapter_scores.keys())
+            values_main = list(chapter_scores.values())
+            graphique_principal = generate_radar_chart(values_main, labels_main, "Overall Compliance by Chapter")
+            main_chart = {
+                "type": "radar",
+                "title": "Overall Compliance by Chapter",
+                "labels": labels_main,
+                "values": values_main,
+                "image_base64": graphique_principal
+            }
 
         resume_detaille = []
         for r in responses:
@@ -1029,8 +1076,9 @@ def generate_summary():
 
         return jsonify({
             "score_final": score_final,
-            "graphique_principal": graphique_principal,
-            "graphiques_sous_chapitres": graphiques_sous_chapitres,
+            "graphique_principal": graphique_principal,  # legacy
+            "main_chart": main_chart,
+            "graphiques_sous_chapitres": graphiques_sous_chapitres,  # legacy
             "scores_chapitres": chapter_scores,
             "scores_sous_chapitres": subchapter_scores,
             "resume_detaille": resume_detaille,
@@ -1040,7 +1088,7 @@ def generate_summary():
             "chapters_completed": len(chapters),
             "is_partial": only_completed,
             "edited_questions": list(session.get("edited_questions", {}).keys()),
-            "conversation_id": session.get("conversation_id")  # Inclure l'ID de conversation
+            "conversation_id": session.get("conversation_id")
         })
 
     except Exception as e:
